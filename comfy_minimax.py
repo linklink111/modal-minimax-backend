@@ -18,7 +18,6 @@ image = (
 app = modal.App("minimax-h3-comfyui", image=image)
 
 @app.function(
-    # gpu="A100-80GB",  # 调试节点阶段先注释掉 GPU，省钱！
     volumes={"/root/ComfyUI/models_external": vol},
     timeout=3600,
     scaledown_window=120,
@@ -31,6 +30,8 @@ def ui():
     ln -s /root/ComfyUI/models_external/diffusion_models /root/ComfyUI/models/diffusion_models && \
     ln -s /root/ComfyUI/models_external/text_encoders /root/ComfyUI/models/text_encoders && \
     ln -s /root/ComfyUI/models_external/vae /root/ComfyUI/models/vae && \
-    python /root/ComfyUI/main.py --listen 0.0.0.0 --port 8188 --cpu
+    python /root/ComfyUI/main.py --listen 0.0.0.0 --port 8188 --cpu --enable-cors-header "*"
     """
     subprocess.Popen(cmd, shell=True)
+
+    
