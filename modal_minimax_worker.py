@@ -488,29 +488,79 @@ class MiniMaxWorker:
 # =============================================================================
 # 统一 FastAPI Webhook 入口（自动识别视频表或音频表事件并投递对应分支）
 # =============================================================================
-@app.function(image=modal.Image.debian_slim().pip_install("fastapi[standard]"))
-@modal.fastapi_endpoint(method="POST")
-async def webhook(request: Request):
-    payload = await request.json()
-    table_name = payload.get("table") or payload.get("type_table") or "minimax_tasks"
-    record = payload.get("record") or payload
-    task_id = record.get("id") or record.get("task_id")
+# =============================================================================
+# 支持浏览器跨域 (CORS) 的统一 FastAPI 入口（既可接 Supabase Webhook，也可由前端按钮直接调用）
+# =============================================================================
+@app.function(
+    image=modal.Image.debian_slim().pip_install("fastapi[standard]", "supabase"),
+    secrets=[app_secrets],
+)
+@modal.asgi_app()
+def fastapi_app():
+    from fastapi import FastAPI, Request
+    from fastapi.middleware.cors import CORSMiddleware
+    from supabase import create_client
 
-    if not task_id:
-        return {"ok": False, "error": "Missing task_id in payload"}
+    web_app = FastAPI()
+    web_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-    if "status" in record and record["status"] != "pending":
-        return {"ok": True, "ignored": True, "status": record["status"]}
+    @web_app.post("/")
+    async def trigger_worker(request: Request):
+        payload = await request.json()
+        worker = MiniMaxWorker()
 
-    worker = MiniMaxWorker()
-    if table_name == "minimax_audio_tasks":
-        call = worker.process_audio_task.spawn(task_id)
-    else:
-        call = worker.process_video_task.spawn(task_id)
+        # 模式 A：一键批量唤醒所有积压的 pending 任务（包括到期定时任务）
+        if payload.get("action") == "flush_pending":
+            sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
+            now_utc = datetime.now(timezone.utc).isoformat()
+            spawned = []
 
-    return {
-        "ok": True,
-        "table": table_name,
-        "task_id": task_id,
-        "modal_call_id": call.object_id,
-    }
+            v_res = (
+                sb.table("minimax_tasks")
+                .select("id")
+                .eq("status", "pending")
+                .or_(f"scheduled_at.is.null,scheduled_at.lte.{now_utc}")
+                .execute()
+            )
+            for row in v_res.data or []:
+                call = worker.process_video_task.spawn(row["id"])
+                spawned.append({"table": "minimax_tasks", "id": row["id"], "call_id": call.object_id})
+
+            a_res = (
+                sb.table("minimax_audio_tasks")
+                .select("id")
+                .eq("status", "pending")
+                .or_(f"scheduled_at.is.null,scheduled_at.lte.{now_utc}")
+                .execute()
+            )
+            for row in a_res.data or []:
+                call = worker.process_audio_task.spawn(row["id"])
+                spawned.append({"table": "minimax_audio_tasks", "id": row["id"], "call_id": call.object_id})
+
+            return {"ok": True, "action": "flush_pending", "count": len(spawned), "spawned": spawned}
+
+        # 模式 B：单条任务触发（兼容 Supabase Webhook 格式与前端单卡片手动启动）
+        table_name = payload.get("table") or "minimax_tasks"
+        record = payload.get("record") or payload
+        task_id = record.get("id") or record.get("task_id")
+
+        if not task_id:
+            return {"ok": False, "error": "Missing task_id in payload"}
+
+        if "status" in record and record["status"] != "pending":
+            return {"ok": True, "ignored": True, "status": record["status"]}
+
+        if table_name == "minimax_audio_tasks":
+            call = worker.process_audio_task.spawn(task_id)
+        else:
+            call = worker.process_video_task.spawn(task_id)
+
+        return {"ok": True, "table": table_name, "task_id": task_id, "modal_call_id": call.object_id}
+
+    return web_app
