@@ -1,4 +1,5 @@
 import glob
+import math
 import os
 import random
 import subprocess
@@ -70,6 +71,8 @@ class MiniMaxWorker:
         self.bunny_password = os.environ["BUNNY_PASSWORD"]
         self.bunny_storage_url = f"https://storage.bunnycdn.com/{self.bunny_zone}"
         self.bunny_pull_zone_url = os.environ["BUNNY_PULL_ZONE_URL"].rstrip("/")
+        # 标记当前容器是否是刚冷启动出来的首单任务
+        self.is_first_task_after_boot = True
 
         link_cmd = """
         mkdir -p /root/ComfyUI/models_external/diffusion_models \
@@ -229,6 +232,73 @@ class MiniMaxWorker:
         )
         return model
 
+    def calculate_and_record_cost(
+        self,
+        table_name: str,
+        task_id: str,
+        started_iso: str,
+        completed_iso: str,
+        is_cold_boot_task: bool,
+    ) -> tuple[float, float]:
+        """计算冷启动秒数与精确人民币花费（支持按秒计费与按小时向上取整）"""
+        try:
+            t_res = (
+                self.supabase.table(table_name)
+                .select("compute_provider, triggered_at")
+                .eq("id", task_id)
+                .single()
+                .execute()
+            )
+            task_info = t_res.data or {}
+            provider = task_info.get("compute_provider") or "modal"
+
+            c_res = self.supabase.table("compute_configs").select("*").eq("id", provider).single().execute()
+            cfg = c_res.data or {
+                "hourly_rate": 0.80,
+                "currency": "USD",
+                "billing_mode": "per_second",
+                "usd_to_cny": 7.25,
+            }
+
+            started_dt = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
+            completed_dt = datetime.fromisoformat(completed_iso.replace("Z", "+00:00"))
+            triggered_str = task_info.get("triggered_at")
+            triggered_dt = (
+                datetime.fromisoformat(triggered_str.replace("Z", "+00:00")) if triggered_str else started_dt
+            )
+
+            inference_sec = max(1.0, (completed_dt - started_dt).total_seconds())
+            # 仅容器冷启动的首单任务把容器开机等待时间计入冷启动；后续同批次排队任务不重复叠加前面任务的等待时间
+            if is_cold_boot_task:
+                cold_start_sec = max(0.0, (started_dt - triggered_dt).total_seconds())
+                # 防止异常时间戳干扰，冷启动时间上限兜底 600 秒
+                cold_start_sec = min(cold_start_sec, 600.0)
+            else:
+                cold_start_sec = 0.0
+
+            total_billable_sec = inference_sec + cold_start_sec
+
+            hourly_rate = float(cfg["hourly_rate"])
+            rate_cny = (
+                hourly_rate * float(cfg.get("usd_to_cny", 1.0))
+                if cfg.get("currency") == "USD"
+                else hourly_rate
+            )
+
+            if cfg.get("billing_mode") == "per_hour_ceil":
+                billable_hours = max(1, math.ceil(total_billable_sec / 3600.0))
+                cost_cny = round(billable_hours * rate_cny, 4)
+            else:
+                cost_cny = round((total_billable_sec / 3600.0) * rate_cny, 4)
+
+            print(
+                f"  [💰] 成本核算 ({provider}): 冷启动 {cold_start_sec:.1f}s + 推理 {inference_sec:.1f}s = 折合 ¥{cost_cny:.4f}"
+            )
+            return round(cold_start_sec, 1), cost_cny
+        except Exception as e:
+            print(f"  [!] 成本计算异常: {e}")
+            return 0.0, 0.0
+
     # =========================================================================
     # 分支 1：MiniMax H3 音视频联合生成 (minimax_tasks)
     # =========================================================================
@@ -252,15 +322,19 @@ class MiniMaxWorker:
             VHSVideoCombine,
         )
 
+        started_iso = datetime.now(timezone.utc).isoformat()
         update_res = (
             self.supabase.table("minimax_tasks")
-            .update({"status": "processing", "started_at": datetime.now(timezone.utc).isoformat()})
+            .update({"status": "processing", "started_at": started_iso})
             .eq("id", task_id)
             .eq("status", "pending")
             .execute()
         )
         if not update_res.data:
             return {"status": "skipped", "task_id": task_id}
+
+        is_cold_boot_task = self.is_first_task_after_boot
+        self.is_first_task_after_boot = False
 
         task = update_res.data[0]
         cancel_flag = threading.Event()
@@ -280,7 +354,9 @@ class MiniMaxWorker:
             base_frames = max(5, round(duration * 24))
             frame_length = base_frames + (5 - (base_frames % 17)) % 17
 
-            print(f"[⚙] 视频推理 {task_id} | {duration}s | {aspect_str} | {megapixels}MP | 参考图:{len(local_images)}张")
+            print(
+                f"[⚙] 视频推理 {task_id} | {duration}s | {aspect_str} | {megapixels}MP | 参考图:{len(local_images)}张"
+            )
 
             with Workflow():
                 noise = RandomNoise(seed)
@@ -299,8 +375,19 @@ class MiniMaxWorker:
                     ref_kwargs[f"ref_images.ref_image_{i}"] = img_tensor
 
                 positive, latent = MiniMaxH3ReferenceToVideo(
-                    clip, string, width, height, frame_length, "match",
-                    vae, vae2, None, None, None, None, **ref_kwargs
+                    clip,
+                    string,
+                    width,
+                    height,
+                    frame_length,
+                    "match",
+                    vae,
+                    vae2,
+                    None,
+                    None,
+                    None,
+                    None,
+                    **ref_kwargs,
                 )
 
                 guider = BasicGuider(model, positive)
@@ -312,8 +399,16 @@ class MiniMaxWorker:
                 audio = VAEDecodeAudio(latent, vae2)
 
                 video_out = VHSVideoCombine(
-                    image, 24, 0, f"H3_{task_id[:8]}", "video/h264-mp4",
-                    False, True, audio, None, None
+                    image,
+                    24,
+                    0,
+                    f"H3_{task_id[:8]}",
+                    "video/h264-mp4",
+                    False,
+                    True,
+                    audio,
+                    None,
+                    None,
                 )
 
             stop_watcher = self._start_cancel_watcher("minimax_tasks", task_id, cancel_flag)
@@ -332,16 +427,29 @@ class MiniMaxWorker:
             local_video = os.path.join(COMFY_OUTPUT_DIR, gifs_info[0].get("subfolder", ""), gifs_info[0]["filename"])
             cdn_video_url = self.upload_to_bunny(local_video, f"output/minimax_{task_id}_{int(time.time())}.mp4")
 
+            completed_iso = datetime.now(timezone.utc).isoformat()
+            cold_sec, cost_cny = self.calculate_and_record_cost(
+                "minimax_tasks", task_id, started_iso, completed_iso, is_cold_boot_task
+            )
+
             self.supabase.table("minimax_tasks").update(
                 {
                     "status": "completed",
                     "result_video": cdn_video_url,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "completed_at": completed_iso,
+                    "cold_start_seconds": cold_sec,
+                    "cost_cny": cost_cny,
                 }
             ).eq("id", task_id).execute()
 
             print(f"[★] 视频任务 {task_id} 完成: {cdn_video_url}")
-            return {"status": "completed", "task_id": task_id, "video_url": cdn_video_url}
+            return {
+                "status": "completed",
+                "task_id": task_id,
+                "video_url": cdn_video_url,
+                "cold_start_seconds": cold_sec,
+                "cost_cny": cost_cny,
+            }
 
         except TaskCancelledException:
             self.supabase.table("minimax_tasks").update(
@@ -381,15 +489,19 @@ class MiniMaxWorker:
             VAELoader,
         )
 
+        started_iso = datetime.now(timezone.utc).isoformat()
         update_res = (
             self.supabase.table("minimax_audio_tasks")
-            .update({"status": "processing", "started_at": datetime.now(timezone.utc).isoformat()})
+            .update({"status": "processing", "started_at": started_iso})
             .eq("id", task_id)
             .eq("status", "pending")
             .execute()
         )
         if not update_res.data:
             return {"status": "skipped", "task_id": task_id}
+
+        is_cold_boot_task = self.is_first_task_after_boot
+        self.is_first_task_after_boot = False
 
         task = update_res.data[0]
         cancel_flag = threading.Event()
@@ -425,8 +537,19 @@ class MiniMaxWorker:
 
                 # 音频专用模式：视频分辨率设为极小的 32x32 占位以跳过视觉计算开销
                 positive, latent = MiniMaxH3ReferenceToVideo(
-                    clip, string, 32, 32, frame_length, "match",
-                    vae, vae2, None, None, None, None, **ref_kwargs
+                    clip,
+                    string,
+                    32,
+                    32,
+                    frame_length,
+                    "match",
+                    vae,
+                    vae2,
+                    None,
+                    None,
+                    None,
+                    None,
+                    **ref_kwargs,
                 )
 
                 guider = BasicGuider(model, positive)
@@ -456,16 +579,29 @@ class MiniMaxWorker:
                 local_audio, f"output/minimax_audio_{task_id}_{int(time.time())}.{ext}"
             )
 
+            completed_iso = datetime.now(timezone.utc).isoformat()
+            cold_sec, cost_cny = self.calculate_and_record_cost(
+                "minimax_audio_tasks", task_id, started_iso, completed_iso, is_cold_boot_task
+            )
+
             self.supabase.table("minimax_audio_tasks").update(
                 {
                     "status": "completed",
                     "result_audio": cdn_audio_url,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "completed_at": completed_iso,
+                    "cold_start_seconds": cold_sec,
+                    "cost_cny": cost_cny,
                 }
             ).eq("id", task_id).execute()
 
             print(f"[★] 音频任务 {task_id} 完成: {cdn_audio_url}")
-            return {"status": "completed", "task_id": task_id, "audio_url": cdn_audio_url}
+            return {
+                "status": "completed",
+                "task_id": task_id,
+                "audio_url": cdn_audio_url,
+                "cold_start_seconds": cold_sec,
+                "cost_cny": cost_cny,
+            }
 
         except TaskCancelledException:
             self.supabase.table("minimax_audio_tasks").update(
@@ -485,9 +621,6 @@ class MiniMaxWorker:
             self.cleanup_temp_files(input_prefix, local_audio)
 
 
-# =============================================================================
-# 统一 FastAPI Webhook 入口（自动识别视频表或音频表事件并投递对应分支）
-# =============================================================================
 # =============================================================================
 # 支持浏览器跨域 (CORS) 的统一 FastAPI 入口（既可接 Supabase Webhook，也可由前端按钮直接调用）
 # =============================================================================
@@ -513,33 +646,43 @@ def fastapi_app():
     @web_app.post("/")
     async def trigger_worker(request: Request):
         payload = await request.json()
+        sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
         worker = MiniMaxWorker()
+        now_utc = datetime.now(timezone.utc).isoformat()
+        provider = payload.get("compute_provider") or "modal"
 
         # 模式 A：一键批量唤醒所有积压的 pending 任务（包括到期定时任务）
         if payload.get("action") == "flush_pending":
-            sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
-            now_utc = datetime.now(timezone.utc).isoformat()
             spawned = []
 
             v_res = (
                 sb.table("minimax_tasks")
-                .select("id")
+                .select("id, triggered_at")
                 .eq("status", "pending")
                 .or_(f"scheduled_at.is.null,scheduled_at.lte.{now_utc}")
                 .execute()
             )
             for row in v_res.data or []:
+                # 若前端尚未写入 triggered_at，则由入口兜底记录触发时刻以便准确计算冷启动耗时
+                if not row.get("triggered_at"):
+                    sb.table("minimax_tasks").update(
+                        {"triggered_at": now_utc, "compute_provider": provider}
+                    ).eq("id", row["id"]).execute()
                 call = worker.process_video_task.spawn(row["id"])
                 spawned.append({"table": "minimax_tasks", "id": row["id"], "call_id": call.object_id})
 
             a_res = (
                 sb.table("minimax_audio_tasks")
-                .select("id")
+                .select("id, triggered_at")
                 .eq("status", "pending")
                 .or_(f"scheduled_at.is.null,scheduled_at.lte.{now_utc}")
                 .execute()
             )
             for row in a_res.data or []:
+                if not row.get("triggered_at"):
+                    sb.table("minimax_audio_tasks").update(
+                        {"triggered_at": now_utc, "compute_provider": provider}
+                    ).eq("id", row["id"]).execute()
                 call = worker.process_audio_task.spawn(row["id"])
                 spawned.append({"table": "minimax_audio_tasks", "id": row["id"], "call_id": call.object_id})
 
@@ -555,6 +698,12 @@ def fastapi_app():
 
         if "status" in record and record["status"] != "pending":
             return {"ok": True, "ignored": True, "status": record["status"]}
+
+        # 兜底补全 triggered_at 与 compute_provider
+        if not record.get("triggered_at"):
+            sb.table(table_name).update(
+                {"triggered_at": now_utc, "compute_provider": provider}
+            ).eq("id", task_id).eq("status", "pending").execute()
 
         if table_name == "minimax_audio_tasks":
             call = worker.process_audio_task.spawn(task_id)
