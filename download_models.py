@@ -24,6 +24,7 @@ def download():
         "Comfy-Org/MiniMax-H3",
         "Winnougan/Cobijada_Minimax-H3_Hybrid_Pruned_ComfyUI",
         "lightx2v/Minimax-h3-Turbo",
+        "ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot",  # <-- 新增仓库
     ]
     repo_file_map = {repo: list_repo_files(repo) for repo in candidate_repos}
 
@@ -48,7 +49,8 @@ def download():
 
     tasks = [
         ("Cobijada_H3_Hybrid_Uncensored_pruned_hybrid_int8_convrot_pruned.safetensors", "diffusion_models"),
-        ("qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "text_encoders"),
+        ("qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "text_encoders"),  # 保留原模型
+        ("qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors", "text_encoders"),  # <-- 新增模型
         ("minimax_h3_video_vae_fp16.safetensors", "vae"),
         ("minimax_h3_audio_vae_fp32.safetensors", "vae"),
         ("minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", "loras"),
