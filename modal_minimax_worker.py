@@ -706,9 +706,9 @@ def fastapi_app():
             ).eq("id", task_id).eq("status", "pending").execute()
 
         if table_name == "minimax_audio_tasks":
-            call = worker.process_audio_task.spawn(task_id)
+            call = await worker.process_audio_task.spawn.aio(task_id)
         else:
-            call = worker.process_video_task.spawn(task_id)
+            call = await worker.process_video_task.spawn.aio(task_id)
 
         return {"ok": True, "table": table_name, "task_id": task_id, "modal_call_id": call.object_id}
 
