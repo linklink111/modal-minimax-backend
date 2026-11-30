@@ -6,27 +6,57 @@ echo "=================================================="
 echo "🚀 开始部署 MiniMax H3 ComfyUI 环境与模型"
 echo "=================================================="
 
+# 0. 配置 Git 国内镜像加速 (已验证 gh-proxy.com 可用) 与大仓库缓冲
+echo "🌐 [0/5] 配置 GitHub 镜像加速与网络参数..."
+git config --global http.sslVerify false
+git config --global http.postBuffer 524288000
+git config --global --unset-all url."https://ghfast.top/https://github.com/".insteadOf 2>/dev/null || true
+git config --global --unset-all url."https://gh-proxy.com/https://github.com/".insteadOf 2>/dev/null || true
+git config --global url."https://gh-proxy.com/https://github.com/".insteadOf "https://github.com/"
+
 # 1. 安装基础系统依赖
 echo "📦 [1/5] 安装系统依赖 (git, wget, ffmpeg, libgl1)..."
 apt-get update && apt-get install -y git wget ffmpeg libgl1 libglib2.0-0
 
-# 2. 克隆 ComfyUI 本体及 Custom Nodes
+# 2. 克隆 ComfyUI 本体及 Custom Nodes (自动清理上次中断的残缺目录)
 echo "📥 [2/5] 克隆 ComfyUI 与 Custom Nodes..."
+if [ -d "/root/ComfyUI" ] && [ ! -f "/root/ComfyUI/main.py" ]; then
+    echo "🧹 检测到残缺的 ComfyUI 目录，正在清理重拉..."
+    rm -rf /root/ComfyUI
+fi
+
 if [ ! -d "/root/ComfyUI" ]; then
     git clone https://github.com/comfyanonymous/ComfyUI.git /root/ComfyUI
 fi
+
 cd /root/ComfyUI
 pip install --upgrade pip
 pip install -r requirements.txt
 
+mkdir -p /root/ComfyUI/custom_nodes
 cd /root/ComfyUI/custom_nodes
+
+# 辅助函数：安全克隆或更新节点（自动清理半成品目录）
+clone_node() {
+    local repo_url="$1"
+    local dir_name="$2"
+    if [ -d "$dir_name" ] && [ ! -d "$dir_name/.git" ]; then
+        rm -rf "$dir_name"
+    fi
+    if [ ! -d "$dir_name" ]; then
+        git clone "$repo_url" "$dir_name"
+    fi
+}
+
 # ComfyUI-Manager
-[ ! -d "ComfyUI-Manager" ] && git clone https://github.com/ltdrdata/ComfyUI-Manager.git
+clone_node "https://github.com/ltdrdata/ComfyUI-Manager.git" "ComfyUI-Manager"
+
 # ComfyUI-KJNodes
-[ ! -d "ComfyUI-KJNodes" ] && git clone https://github.com/kijai/ComfyUI-KJNodes.git
+clone_node "https://github.com/kijai/ComfyUI-KJNodes.git" "ComfyUI-KJNodes"
 pip install -r /root/ComfyUI/custom_nodes/ComfyUI-KJNodes/requirements.txt
+
 # ComfyUI-VideoHelperSuite
-[ ! -d "ComfyUI-VideoHelperSuite" ] && git clone https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git
+clone_node "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git" "ComfyUI-VideoHelperSuite"
 pip install -r /root/ComfyUI/custom_nodes/ComfyUI-VideoHelperSuite/requirements.txt
 
 # 3. 安装推理加速与 Worker 运行依赖
@@ -105,4 +135,3 @@ echo "=================================================="
 EOF
 
 chmod +x /root/setup_minimax_h3.sh
-bash /root/setup_minimax_h3.sh
